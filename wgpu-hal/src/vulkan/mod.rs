@@ -671,6 +671,7 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    framebuffers: Mutex<FramebufferCache>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -696,6 +697,7 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        self.framebuffers.lock().clear(&self.raw);
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -1064,6 +1066,7 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    attachment_key: AttachmentViewKey,
 }
 
 impl crate::DynTextureView for TextureView {}
@@ -1232,6 +1235,145 @@ impl FramebufferKey {
     }
 }
 
+/// What a texture view shows of its texture.  Two views with the same key
+/// are the same as attachments of a framebuffer.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct AttachmentViewKey {
+    texture: vk::Image,
+    texture_identity: ResourceIdentity<vk::Image>,
+    view_type: vk::ImageViewType,
+    format: vk::Format,
+    aspect_mask: vk::ImageAspectFlags,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+    swizzle: [vk::ComponentSwizzle; 4],
+    /// Empty: the usage of the texture.
+    usage: vk::ImageUsageFlags,
+}
+
+/// The key of a framebuffer of the device ([`FramebufferCache`]).
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct SharedFramebufferKey {
+    raw_pass: vk::RenderPass,
+    attachments: ArrayVec<AttachmentViewKey, { MAX_TOTAL_ATTACHMENTS }>,
+    extent: wgt::Extent3d,
+}
+
+struct SharedFramebuffer {
+    raw: vk::Framebuffer,
+    /// The image views of the framebuffer, which are its own: the views of
+    /// the user may go while the framebuffer stays.
+    views: ArrayVec<vk::ImageView, { MAX_TOTAL_ATTACHMENTS }>,
+    /// How often command encoders that were not reset since have used it.
+    users: u32,
+    /// A framebuffer with this key was made before: the pass comes again.
+    recurring: bool,
+    /// The value of [`FramebufferCache::resets`] when it was last released.
+    last_used: u64,
+}
+
+/// The framebuffers of the render passes whose attachments are all texture
+/// views of the user.
+///
+/// A framebuffer is found by what its attachments show of their textures,
+/// not by the texture views, and stays after the command encoder that used
+/// it is reset.  So a pass that is drawn every frame into the same textures
+/// uses one framebuffer, also when the user makes new texture views for
+/// every frame.  Making a framebuffer for every pass is costly with some
+/// drivers: a tile-based renderer sets up its render target for a new
+/// framebuffer and tears it down with it.
+///
+/// Only the framebuffer of a pass that comes again stays: a framebuffer
+/// that was used once goes when the encoder that used it is reset, and its
+/// key is remembered ([`Self::seen`]); the next one of that key stays.  So the
+/// passes that are drawn once (while an application loads, for example)
+/// keep nothing alive, and a framebuffer can hold much memory of the driver.
+///
+/// A framebuffer that stays goes when one of its textures is destroyed, or
+/// when no encoder uses it and [`Self::IDLE_RESETS`] encoders were reset
+/// since its last use, or when more than [`Self::IDLE_LIMIT`] are unused.
+#[derive(Default)]
+struct FramebufferCache {
+    framebuffers: FastHashMap<SharedFramebufferKey, SharedFramebuffer>,
+    /// The keys of the framebuffers that were made once and are gone.
+    seen: HashSet<SharedFramebufferKey>,
+    /// Counts the resets of command encoders.
+    resets: u64,
+}
+
+impl FramebufferCache {
+    const IDLE_RESETS: u64 = 256;
+    const IDLE_LIMIT: usize = 32;
+    /// The keys that are remembered at most; then all are forgotten.
+    const SEEN_LIMIT: usize = 1024;
+
+    unsafe fn destroy(device: &ash::Device, framebuffer: SharedFramebuffer) {
+        unsafe { device.destroy_framebuffer(framebuffer.raw, None) };
+        for view in framebuffer.views {
+            unsafe { device.destroy_image_view(view, None) };
+        }
+    }
+
+    /// A command encoder was reset, or is destroyed: `used` are the
+    /// framebuffers that it has used, once for each use.
+    fn release(&mut self, device: &ash::Device, used: impl Iterator<Item = SharedFramebufferKey>) {
+        self.resets += 1;
+        for key in used {
+            // The framebuffer is gone when its texture was destroyed first.
+            if let Some(framebuffer) = self.framebuffers.get_mut(&key) {
+                framebuffer.users -= 1;
+                framebuffer.last_used = self.resets;
+            }
+        }
+        let idle = || {
+            self.framebuffers
+                .values()
+                .filter(|framebuffer| framebuffer.users == 0)
+                .map(|framebuffer| framebuffer.last_used)
+        };
+        // The last use of the oldest unused framebuffer that stays.
+        let mut oldest = self.resets.saturating_sub(Self::IDLE_RESETS);
+        if idle().count() > Self::IDLE_LIMIT {
+            let mut idle: Vec<u64> = idle().collect();
+            idle.sort_unstable();
+            oldest = oldest.max(idle[idle.len() - Self::IDLE_LIMIT]);
+        }
+        let gone = self.framebuffers.extract_if(|_, framebuffer| {
+            framebuffer.users == 0 && (!framebuffer.recurring || framebuffer.last_used < oldest)
+        });
+        for (key, framebuffer) in gone {
+            if !framebuffer.recurring {
+                if self.seen.len() >= Self::SEEN_LIMIT {
+                    self.seen.clear();
+                }
+                self.seen.insert(key);
+            }
+            unsafe { Self::destroy(device, framebuffer) };
+        }
+    }
+
+    /// A texture is destroyed.  No command buffer that is pending uses it.
+    fn texture_destroyed(&mut self, device: &ash::Device, texture: ResourceIdentity<vk::Image>) {
+        let gone = self.framebuffers.extract_if(|key, _| {
+            key.attachments
+                .iter()
+                .any(|attachment| attachment.texture_identity == texture)
+        });
+        for (_, framebuffer) in gone {
+            unsafe { Self::destroy(device, framebuffer) };
+        }
+    }
+
+    fn clear(&mut self, device: &ash::Device) {
+        self.seen.clear();
+        for (_, framebuffer) in self.framebuffers.drain() {
+            unsafe { Self::destroy(device, framebuffer) };
+        }
+    }
+}
+
 /// A texture view paired with its identity.
 #[derive(Copy, Clone)]
 struct IdentifiedTextureView {
@@ -1289,7 +1431,12 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
+    /// The framebuffers that have a view of `temp_texture_views`.  The others
+    /// are the device's (`DeviceShared::framebuffers`).
     framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
+    /// The framebuffers of the device that this encoder has used since it
+    /// was last reset, once for each use.
+    shared_framebuffers: Vec<SharedFramebufferKey>,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,
@@ -1319,6 +1466,10 @@ impl Drop for CommandEncoder {
         for (_, fb) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(fb, None) };
         }
+        self.device
+            .framebuffers
+            .lock()
+            .release(&self.device.raw, self.shared_framebuffers.drain(..));
 
         for (_, view) in self.temp_texture_views.drain() {
             unsafe { self.device.raw.destroy_image_view(view.raw, None) };

@@ -1329,6 +1329,10 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_texture(&self, texture: super::Texture) {
+        self.shared
+            .framebuffers
+            .lock()
+            .texture_destroyed(&self.shared.raw, texture.identity);
         if texture.drop_guard.is_none() {
             unsafe { self.shared.raw.destroy_image(texture.raw, None) };
         }
@@ -1395,10 +1399,29 @@ impl crate::Device for super::Device {
         let layers =
             NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
 
+        let mut attachment_key = super::AttachmentViewKey {
+            texture: texture.raw,
+            texture_identity: texture.identity,
+            view_type: vk_info.view_type,
+            format: raw_format,
+            aspect_mask: subresource_range.aspect_mask,
+            base_mip_level: subresource_range.base_mip_level,
+            level_count: subresource_range.level_count,
+            base_array_layer: subresource_range.base_array_layer,
+            layer_count: subresource_range.layer_count,
+            swizzle: [
+                vk_info.components.r,
+                vk_info.components.g,
+                vk_info.components.b,
+                vk_info.components.a,
+            ],
+            usage: vk::ImageUsageFlags::empty(),
+        };
+
         let mut image_view_info;
         if self.shared.private_caps.image_view_usage && !desc.usage.is_empty() {
-            image_view_info =
-                vk::ImageViewUsageCreateInfo::default().usage(conv::map_texture_usage(desc.usage));
+            attachment_key.usage = conv::map_texture_usage(desc.usage);
+            image_view_info = vk::ImageViewUsageCreateInfo::default().usage(attachment_key.usage);
             vk_info = vk_info.push_next(&mut image_view_info);
         }
 
@@ -1423,6 +1446,7 @@ impl crate::Device for super::Device {
             dimension: desc.dimension,
             texture_identity: texture.identity,
             view_identity: identity,
+            attachment_key,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
@@ -1521,6 +1545,7 @@ impl crate::Device for super::Device {
             rpass_debug_marker_active: false,
             end_of_pass_timer_query: None,
             framebuffers: Default::default(),
+            shared_framebuffers: Vec::new(),
             temp_texture_views: Default::default(),
             counters: Arc::clone(&self.counters),
             current_pipeline_is_multiview: false,

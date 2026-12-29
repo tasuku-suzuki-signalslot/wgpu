@@ -314,11 +314,17 @@ impl Surface for NativeSurface {
             .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
             .collect::<Vec<_>>();
 
+        let image_identities = images
+            .iter()
+            .map(|_| device.shared.texture_identity_factory.next())
+            .collect();
+
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
             device: Arc::clone(&device.shared),
             images,
+            image_identities,
             fence,
             config: config.clone(),
             acquire_semaphores,
@@ -344,6 +350,10 @@ pub(crate) struct NativeSwapchain {
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
+    /// The identity of each image, the same every time the image is
+    /// acquired, so that the device finds the framebuffers of the image
+    /// again (`FramebufferCache`).
+    image_identities: Vec<crate::vulkan::ResourceIdentity<vk::Image>>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
     config: crate::SurfaceConfiguration,
@@ -448,6 +458,15 @@ impl Swapchain for NativeSwapchain {
                     .map_err(map_host_device_oom_and_lost_err)
             };
         };
+
+        // The framebuffers of the images go before the images do.
+        for &identity in &self.image_identities {
+            device
+                .shared
+                .framebuffers
+                .lock()
+                .texture_destroyed(&device.shared.raw, identity);
+        }
 
         if let Some(fence) = self.fence {
             unsafe { device.shared.raw.destroy_fence(fence, None) }
@@ -570,7 +589,7 @@ impl Swapchain for NativeSwapchain {
             return Err(crate::SurfaceError::Outdated);
         }
 
-        let identity = self.device.texture_identity_factory.next();
+        let identity = self.image_identities[index as usize];
 
         let texture = crate::vulkan::SurfaceTexture {
             index,

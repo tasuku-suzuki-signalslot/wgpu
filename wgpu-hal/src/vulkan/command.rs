@@ -193,6 +193,89 @@ impl super::CommandEncoder {
         })
     }
 
+    /// The framebuffer of the device for `key`, which this encoder uses
+    /// until it is reset.
+    fn make_shared_framebuffer(
+        &mut self,
+        key: super::SharedFramebufferKey,
+    ) -> Result<vk::Framebuffer, crate::DeviceError> {
+        let mut cache = self.device.framebuffers.lock();
+        let recurring = cache.seen.remove(&key);
+        let raw = match cache.framebuffers.entry(key.clone()) {
+            Entry::Occupied(mut e) => {
+                e.get_mut().users += 1;
+                e.get_mut().recurring = true;
+                e.get().raw
+            }
+            Entry::Vacant(e) => {
+                let mut views = ArrayVec::<vk::ImageView, { super::MAX_TOTAL_ATTACHMENTS }>::new();
+                let mut made = Ok(());
+                for attachment in &key.attachments {
+                    let mut vk_info = vk::ImageViewCreateInfo::default()
+                        .image(attachment.texture)
+                        .view_type(attachment.view_type)
+                        .format(attachment.format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: attachment.aspect_mask,
+                            base_mip_level: attachment.base_mip_level,
+                            level_count: attachment.level_count,
+                            base_array_layer: attachment.base_array_layer,
+                            layer_count: attachment.layer_count,
+                        })
+                        .components(vk::ComponentMapping {
+                            r: attachment.swizzle[0],
+                            g: attachment.swizzle[1],
+                            b: attachment.swizzle[2],
+                            a: attachment.swizzle[3],
+                        });
+                    let mut usage_info;
+                    if !attachment.usage.is_empty() {
+                        usage_info = vk::ImageViewUsageCreateInfo::default().usage(attachment.usage);
+                        vk_info = vk_info.push_next(&mut usage_info);
+                    }
+                    match unsafe { self.device.raw.create_image_view(&vk_info, None) } {
+                        Ok(view) => views.push(view),
+                        Err(error) => {
+                            made = Err(super::map_host_device_oom_and_ioca_err(error));
+                            break;
+                        }
+                    }
+                }
+                let raw = made.and_then(|()| {
+                    let vk_info = vk::FramebufferCreateInfo::default()
+                        .render_pass(key.raw_pass)
+                        .width(key.extent.width)
+                        .height(key.extent.height)
+                        .layers(key.extent.depth_or_array_layers)
+                        .attachments(&views);
+                    unsafe { self.device.raw.create_framebuffer(&vk_info, None) }
+                        .map_err(super::map_host_device_oom_err)
+                });
+                match raw {
+                    Ok(raw) => {
+                        e.insert(super::SharedFramebuffer {
+                            raw,
+                            views,
+                            users: 1,
+                            recurring,
+                            last_used: 0,
+                        });
+                        raw
+                    }
+                    Err(error) => {
+                        for view in views {
+                            unsafe { self.device.raw.destroy_image_view(view, None) };
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        drop(cache);
+        self.shared_framebuffers.push(key);
+        Ok(raw)
+    }
+
     fn make_temp_texture_view(
         &mut self,
         key: super::TempTextureViewKey,
@@ -302,10 +385,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Delete framebuffers from the framebuffer cache
+        // Delete the framebuffers of this encoder's temporary views
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
         }
+        // and give the device's framebuffers back
+        self.device
+            .framebuffers
+            .lock()
+            .release(&self.device.raw, self.shared_framebuffers.drain(..));
         let _ = unsafe {
             self.device
                 .raw
@@ -963,6 +1051,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             attachment_identities: ArrayVec::default(),
             extent: desc.extent,
         };
+        // The key of the device's framebuffer; none with a temporary view.
+        let mut shared_key = Some(super::SharedFramebufferKey {
+            raw_pass: vk::RenderPass::null(),
+            attachments: ArrayVec::default(),
+            extent: desc.extent,
+        });
 
         for cat in desc.color_attachments {
             if let Some(cat) = cat.as_ref() {
@@ -974,8 +1068,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         mip_level: cat.target.view.base_mip_level,
                         depth_slice: cat.depth_slice.unwrap(),
                     };
+                    shared_key = None;
                     self.make_temp_texture_view(key)?
                 } else {
+                    if let Some(shared_key) = &mut shared_key {
+                        shared_key.attachments.push(cat.target.view.attachment_key);
+                    }
                     cat.target.view.identified_raw_view()
                 };
 
@@ -996,6 +1094,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 if let Some(ref at) = cat.resolve_target {
                     vk_clear_values.push(unsafe { mem::zeroed() });
                     fb_key.push_view(at.view.identified_raw_view());
+                    if let Some(shared_key) = &mut shared_key {
+                        shared_key.attachments.push(at.view.attachment_key);
+                    }
                 }
             } else {
                 rp_key.colors.push(None);
@@ -1015,6 +1116,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 stencil_ops: ds.stencil_ops,
             });
             fb_key.push_view(ds.target.view.identified_raw_view());
+            if let Some(shared_key) = &mut shared_key {
+                shared_key.attachments.push(ds.target.view.attachment_key);
+            }
         }
 
         let render_area = vk::Rect2D {
@@ -1035,7 +1139,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let raw_pass = self.device.make_render_pass(rp_key).unwrap();
         fb_key.raw_pass = raw_pass;
-        let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
+        let raw_framebuffer = match shared_key {
+            Some(mut shared_key) => {
+                shared_key.raw_pass = raw_pass;
+                self.make_shared_framebuffer(shared_key).unwrap()
+            }
+            None => self.make_framebuffer(fb_key).unwrap(),
+        };
 
         let vk_info = vk::RenderPassBeginInfo::default()
             .render_pass(raw_pass)
